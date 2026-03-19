@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>Live API Test</title>
+<style>
+body { font-family: sans-serif; padding: 20px; background: #1a1a2e; color: #eee; }
+button { padding: 10px 20px; margin: 5px; font-size: 16px; border: none; border-radius: 8px; cursor: pointer; }
+#connectBtn { background: #4CAF50; color: white; }
+#connectBtn.connected { background: #f44336; }
+#status { margin: 10px 0; color: #aaa; }
+#log { background: #0f0f23; padding: 15px; border-radius: 8px; height: 200px; overflow-y: auto; font-size: 14px; white-space: pre-wrap; }
+.ai { color: #4fc3f7; }
+.user { color: #81c784; }
+.system { color: #ffab40; }
+</style>
+</head>
+<body>
+<h2>Gemini Live API Test</h2>
+<label>Voice: <select id="voiceSelect">
+<option value="Kore">Kore (現在)</option>
+<option value="Achernar">Achernar</option>
+<option value="Achird">Achird</option>
+<option value="Algenib">Algenib</option>
+<option value="Algieba">Algieba</option>
+<option value="Alnilam">Alnilam</option>
+<option value="Aoede">Aoede</option>
+<option value="Autonoe">Autonoe</option>
+<option value="Callirrhoe">Callirrhoe</option>
+<option value="Charon">Charon</option>
+<option value="Despina">Despina</option>
+<option value="Enceladus">Enceladus</option>
+<option value="Erinome">Erinome</option>
+<option value="Fenrir">Fenrir</option>
+<option value="Gacrux">Gacrux</option>
+<option value="Iapetus">Iapetus</option>
+<option value="Laomedeia">Laomedeia</option>
+<option value="Leda">Leda</option>
+<option value="Orus">Orus</option>
+<option value="Puck">Puck</option>
+<option value="Pulcherrima">Pulcherrima</option>
+<option value="Rasalgethi">Rasalgethi</option>
+<option value="Sadachbia">Sadachbia</option>
+<option value="Sadaltager">Sadaltager</option>
+<option value="Schedar">Schedar</option>
+<option value="Sulafat">Sulafat</option>
+<option value="Umbriel">Umbriel</option>
+<option value="Vindemiatrix">Vindemiatrix</option>
+<option value="Zephyr">Zephyr</option>
+<option value="Zubenelgenubi">Zubenelgenubi</option>
+</select></label>
+<button id="connectBtn" onclick="toggleConnect()">接続</button>
+<div id="status">未接続 — 声を選んで接続してください</div>
+<div id="log"></div>
+
+<script>
+let connected = false;
+let micStream = null;
+let micCtx = null;
+let muted = false; // AI発話中はマイク送信停止
+
+// --- 接続/切断 ---
+async function toggleConnect() {
+    if (connected) {
+        await window.api.disconnect();
+        stopMic();
+        connected = false;
+        document.getElementById('connectBtn').textContent = '接続';
+        document.getElementById('connectBtn').classList.remove('connected');
+        log('切断しました', 'system');
+    } else {
+        log('接続中...', 'system');
+        const voice = document.getElementById('voiceSelect').value;
+        log('声: ' + voice, 'system');
+        const result = await window.api.connect(voice);
+        if (result.ok) {
+            connected = true;
+            document.getElementById('connectBtn').textContent = '切断';
+            document.getElementById('connectBtn').classList.add('connected');
+            startMic();
+        } else {
+            log('接続失敗: ' + result.error, 'system');
+        }
+    }
+}
+
+// --- マイク ---
+async function startMic() {
+    try {
+        micStream = await navigator.mediaDevices.getUserMedia({
+            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+        });
+        micCtx = new AudioContext({ sampleRate: 16000 });
+        await micCtx.audioWorklet.addModule('mic-processor.js');
+        const source = micCtx.createMediaStreamSource(micStream);
+        const worklet = new AudioWorkletNode(micCtx, 'mic-processor');
+
+        worklet.port.onmessage = (e) => {
+            if (muted || !connected) return;
+            const bytes = new Uint8Array(e.data);
+            let binary = '';
+            for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+            window.api.sendAudio(btoa(binary));
+        };
+
+        source.connect(worklet);
+        log('マイク開始', 'system');
+    } catch (err) {
+        log('マイク失敗: ' + err.message, 'system');
+    }
+}
+
+function stopMic() {
+    if (micCtx) { micCtx.close().catch(() => {}); micCtx = null; }
+    if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
+}
+
+// --- 音声再生（AudioBufferSourceNodeでスケジュール再生） ---
+let playbackCtx = null;
+let nextPlayTime = 0;
+
+function ensurePlayback() {
+    if (!playbackCtx || playbackCtx.state === 'closed') {
+        playbackCtx = new AudioContext({ sampleRate: 24000 });
+        nextPlayTime = 0;
+    }
+}
+
+function scheduleAudioChunk(float32Array) {
+    ensurePlayback();
+    const buffer = playbackCtx.createBuffer(1, float32Array.length, 24000);
+    buffer.getChannelData(0).set(float32Array);
+    const source = playbackCtx.createBufferSource();
+    source.buffer = buffer;
+    source.connect(playbackCtx.destination);
+
+    const now = playbackCtx.currentTime;
+    if (nextPlayTime < now) {
+        nextPlayTime = now;
+    }
+    source.start(nextPlayTime);
+    nextPlayTime += buffer.duration;
+}
+
+// --- イベントハンドラ ---
+let transcriptBuffer = '';
+
+window.api.onAudioChunk((base64) => {
+    if (!connected) return;
+    muted = true; // AI発話中はマイクミュート
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    const int16 = new Int16Array(bytes.buffer);
+    const float32 = new Float32Array(int16.length);
+    for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / 32768;
+    scheduleAudioChunk(float32);
+});
+
+window.api.onTranscriptOut((text) => {
+    transcriptBuffer += text;
+    // 最後の表示を更新
+    const logEl = document.getElementById('log');
+    const last = logEl.lastElementChild;
+    if (last && last.dataset.type === 'ai-current') {
+        last.textContent = 'AI: ' + transcriptBuffer;
+    } else {
+        const div = document.createElement('div');
+        div.className = 'ai';
+        div.dataset.type = 'ai-current';
+        div.textContent = 'AI: ' + transcriptBuffer;
+        logEl.appendChild(div);
+    }
+    logEl.scrollTop = logEl.scrollHeight;
+});
+
+window.api.onTranscriptIn((text) => {
+    log('You: ' + text, 'user');
+});
+
+window.api.onTurnComplete(() => {
+    // スケジュール済み再生完了を待ち、さらに500ms待ってからミュート解除
+    const check = () => {
+        const remaining = playbackCtx ? (nextPlayTime - playbackCtx.currentTime) * 1000 : 0;
+        if (remaining <= 0) {
+            setTimeout(() => {
+                muted = false;
+                log('(マイク再開)', 'system');
+                transcriptBuffer = '';
+                const logEl = document.getElementById('log');
+                const last = logEl.lastElementChild;
+                if (last && last.dataset.type === 'ai-current') {
+                    delete last.dataset.type;
+                }
+            }, 500);
+        } else {
+            setTimeout(check, 200);
+        }
+    };
+    check();
+});
+
+window.api.onStatus((msg) => {
+    document.getElementById('status').textContent = msg;
+    log(msg, 'system');
+});
+
+function log(text, type) {
+    const div = document.createElement('div');
+    div.className = type || '';
+    div.textContent = text;
+    const logEl = document.getElementById('log');
+    logEl.appendChild(div);
+    logEl.scrollTop = logEl.scrollHeight;
+}
+</script>
+</body>
+</html>
